@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Verify zero source maps in dist/
+        run: |
+          if find dist -name '*.map' | grep -q .; then
+            echo "Found forbidden .map files in dist/" >&2
+            exit 1
+          fi
+      - name: Verify packed tarball ESM and CJS imports
+        run: |
+          TARBALL=$(npm pack --silent)
+          TMPDIR=$(mktemp -d)
+          tar -xzf "$TARBALL" -C "$TMPDIR"
+          rm -f "$TARBALL"
+          node -e "import('$TMPDIR/package/dist/esm/index.js').then((m) => { if (typeof m.PaymosEdgeClient !== 'function' || typeof m.createPaymosCheckoutHandler !== 'function' || typeof m.createPaymosWebhookHandler !== 'function' || typeof m.SupabasePaymosStore !== 'function' || typeof m.signRequest !== 'function' || typeof m.verifyWebhookSignature !== 'function') throw new Error('Invalid ESM exports'); console.log('Packed ESM OK:', Object.keys(m).length); })"
+          node -e "const m = require('$TMPDIR/package/dist/cjs/index.js'); if (typeof m.PaymosEdgeClient !== 'function' || typeof m.createPaymosCheckoutHandler !== 'function' || typeof m.createPaymosWebhookHandler !== 'function' || typeof m.SupabasePaymosStore !== 'function' || typeof m.signRequest !== 'function' || typeof m.verifyWebhookSignature !== 'function') throw new Error('Invalid CJS exports'); console.log('Packed CJS OK:', Object.keys(m).length);"
+          test -f "$TMPDIR/package/supabase/migrations/20261209000000_paymos_tables.sql"
+          test -f "$TMPDIR/package/supabase/functions/paymos-checkout/index.ts"
+          test -f "$TMPDIR/package/supabase/functions/paymos-webhook/index.ts"
+          rm -rf "$TMPDIR"

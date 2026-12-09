@@ -1,0 +1,72 @@
+{
+  "name": "@paymos/supabase",
+  "version": "1.0.0",
+  "description": "Official Supabase Edge Functions and Postgres integration for Paymos custodial crypto payment processing — Web Crypto HMAC-SHA256 Merchant API client, RFC 9457 ProblemDetails handlers, raw-body webhook verification, and RLS-hardened Postgres sync.",
+  "keywords": [
+    "supabase",
+    "supabase-edge-functions",
+    "postgres",
+    "deno",
+    "paymos",
+    "payments",
+    "crypto",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "xaut",
+    "webhooks"
+  ],
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/supabase-paymos/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paymos-labs/supabase-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "supabase",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "devDependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
