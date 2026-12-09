@@ -109,18 +109,25 @@ interface TestDatabase {
   };
 }
 
+class NoopWebSocket {}
+
+const TEST_CLIENT_OPTIONS = {
+  auth: { autoRefreshToken: false, persistSession: false },
+  realtime: { transport: NoopWebSocket as unknown as typeof WebSocket },
+};
+
 describe("@supabase/supabase-js@2 structural assignability", () => {
   it("accepts real untyped SupabaseClient and schema-typed SupabaseClient<Database> without casts", () => {
     const untypedClient: SupabaseClient = createClient(
       "https://example.supabase.co",
       "test-service-role-key",
-      { auth: { autoRefreshToken: false, persistSession: false } },
+      TEST_CLIENT_OPTIONS,
     );
 
     const typedClient: SupabaseClient<TestDatabase> = createClient<TestDatabase>(
       "https://example.supabase.co",
       "test-service-role-key",
-      { auth: { autoRefreshToken: false, persistSession: false } },
+      TEST_CLIENT_OPTIONS,
     );
 
     // Compile-time structural assignability checks verified by `tsc --noEmit`
@@ -161,7 +168,7 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
       "https://example.supabase.co",
       "test-service-role-key",
       {
-        auth: { autoRefreshToken: false, persistSession: false },
+        ...TEST_CLIENT_OPTIONS,
         global: { fetch: customFetch },
       },
     );
