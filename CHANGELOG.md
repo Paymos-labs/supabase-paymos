@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-28
+
+- fix(plugins): make CI and tests version-agnostic across 6 Tier-2 mirrors
+
 ## [1.0.1] - 2026-12-28
 
 - fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors

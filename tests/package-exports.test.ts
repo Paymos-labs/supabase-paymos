@@ -33,7 +33,7 @@ describe("@paymos/supabase package metadata, portability, and dist exports", () 
     };
 
     expect(pkg.name).toBe("@paymos/supabase");
-    expect(pkg.version).toBe("1.0.0");
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.license).toBe("MIT");
     expect(pkg.author).toBe("Paymos Labs <support@paymos.io>");
     expect(pkg.files).toEqual(["dist", "supabase", "README.md", "LICENSE", "CHANGELOG.md"]);
@@ -87,7 +87,10 @@ describe("@paymos/supabase package metadata, portability, and dist exports", () 
       expect(cjsMod[name], `CJS missing ${name}`).toBeDefined();
     }
 
-    expect(esmMod.PAYMOS_USER_AGENT).toBe("paymos-supabase/1.0.0");
-    expect(cjsMod.PAYMOS_USER_AGENT).toBe("paymos-supabase/1.0.0");
+    const pkg = JSON.parse(readFileSync(resolve(rootDir, "package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(esmMod.PAYMOS_USER_AGENT).toBe(`paymos-supabase/${pkg.version}`);
+    expect(cjsMod.PAYMOS_USER_AGENT).toBe(`paymos-supabase/${pkg.version}`);
   });
 });

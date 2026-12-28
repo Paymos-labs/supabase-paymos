@@ -15,7 +15,7 @@ import {
   createProblemResponse,
   redactSecrets,
   type PaymosEdgeHandler,
-} from "npm:@paymos/supabase@1.0.0";
+} from "npm:@paymos/supabase@1.0.2";
 
 let cachedHandler: PaymosEdgeHandler | null = null;
 
