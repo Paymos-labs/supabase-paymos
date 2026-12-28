@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+  PaymosEnvironmentMismatchError,
   SupabasePaymosStore,
   createPaymosWebhookHandler,
   signWebhook,
@@ -157,7 +158,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
       event_type: "invoice.confirming",
       version: 1,
       occurred_at: 1700000010,
-      data: { invoice_id: "inv_sync_1", status: "confirming", is_final: false },
+      data: { invoice_id: "inv_sync_1", status: "confirming", is_final: false, is_test: true },
     };
     const r1 = await store.syncWebhookEvent(confirmingEvent);
     expect(r1.duplicate).toBe(false);
@@ -175,7 +176,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
       event_type: "invoice.awaiting_payment",
       version: 1,
       occurred_at: 1700000005,
-      data: { invoice_id: "inv_sync_1", status: "awaiting_payment", is_final: false },
+      data: { invoice_id: "inv_sync_1", status: "awaiting_payment", is_final: false, is_test: true },
     };
     const rStale = await store.syncWebhookEvent(staleAwaiting);
     expect(rStale.duplicate).toBe(false);
@@ -191,7 +192,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
       event_type: "invoice.paid",
       version: 1,
       occurred_at: 1700000020,
-      data: { invoice_id: "inv_sync_1", status: "paid", is_final: true },
+      data: { invoice_id: "inv_sync_1", status: "paid", is_final: true, is_test: true },
     };
     const rPaid = await store.syncWebhookEvent(paidEvent);
     expect(rPaid.invoiceSync).toMatchObject({ applied: true, status: "paid" });
@@ -211,6 +212,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
           invoice_id: "inv_sync_1",
           status: regression.status,
           is_final: regression.is_final,
+          is_test: true,
         },
       });
       expect(regRes.invoiceSync).toMatchObject({
@@ -249,6 +251,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
       invoice_id: "inv_race_1",
       status: "expired",
       is_final: true,
+      is_test: false,
     });
     expect(res).toMatchObject({
       applied: false,
@@ -266,7 +269,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
       event_type: "invoice.expired",
       version: 1,
       occurred_at: 1700000100,
-      data: { invoice_id: "inv_late_1", project_id: "prj_1", status: "expired", is_final: true },
+      data: { invoice_id: "inv_late_1", project_id: "prj_1", status: "expired", is_final: true, is_test: false },
     });
 
     const lateRes = await store.syncWebhookEvent({
@@ -278,6 +281,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
         invoice_id: "inv_late_1",
         status: "expired",
         is_final: true,
+        is_test: false,
         paid_late_at: 1700000500,
       },
     });
@@ -326,6 +330,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
         project_id: "prj_1",
         status: "paid",
         is_final: true,
+        is_test: false,
         order: { external_id: "ord_retry_1", amount: "20.00", currency: "USDT" },
       },
     });
@@ -393,6 +398,7 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
         project_id: "prj_1",
         status: "paid",
         is_final: true,
+        is_test: false,
       },
     });
     const signed = await signWebhook({
@@ -486,5 +492,109 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
     );
     expect(webhookFn).toContain("persistEvent:");
     expect(webhookFn).toContain("Supabase database credentials are not configured.");
+    expect(webhookFn).toContain("expectedEnvironment");
+    expect(webhookFn).toContain("projectId:");
+  });
+
+  it("blocks is_test mutation on existing rows, missing/non-bool is_test, and sandbox writes into a live store", async () => {
+    const supabase = new InMemorySupabaseClient();
+    const store = new SupabasePaymosStore(supabase, { expectedEnvironment: "live" });
+
+    // 1. Live store rejects sandbox invoice.paid via syncWebhookEvent, syncInvoiceFromWebhook, and upsertInvoice
+    const sandboxPaidEvent: PaymosWebhookEvent = {
+      event_id: "evt_sbx_live_store",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000100,
+      data: {
+        invoice_id: "inv_sbx_blocked",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+      },
+    };
+    await expect(store.syncWebhookEvent(sandboxPaidEvent)).rejects.toThrow(
+      PaymosEnvironmentMismatchError,
+    );
+    await expect(store.syncInvoiceFromWebhook(sandboxPaidEvent)).rejects.toThrow(
+      PaymosEnvironmentMismatchError,
+    );
+    await expect(
+      store.upsertInvoice({
+        invoice_id: "inv_sbx_blocked",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+      }),
+    ).rejects.toThrow(PaymosEnvironmentMismatchError);
+    expect(supabase.tables.get("paymos_invoices")?.has("inv_sbx_blocked")).toBe(false);
+    expect(supabase.tables.get("paymos_webhook_events")?.has("evt_sbx_live_store")).toBe(false);
+
+    // 2. Missing or non-boolean is_test fails closed with TypeError
+    for (const badIsTest of [undefined, null, "false", 0, 1]) {
+      await expect(
+        store.upsertInvoice({
+          invoice_id: "inv_missing_flag",
+          status: "paid",
+          is_final: true,
+          is_test: badIsTest as unknown as boolean,
+        }),
+      ).rejects.toThrow(TypeError);
+    }
+    expect(supabase.tables.get("paymos_invoices")?.has("inv_missing_flag")).toBe(false);
+
+    // 3. Attempting to flip is_test on an existing invoice row throws PaymosEnvironmentMismatchError
+    const envAgnosticStore = new SupabasePaymosStore(supabase);
+    await envAgnosticStore.upsertInvoice({
+      invoice_id: "inv_immutable_env",
+      project_id: "prj_1",
+      external_order_id: "ord_immutable_env",
+      status: "awaiting_payment",
+      is_final: false,
+      is_test: false,
+      amount: "50.00",
+      currency: "USD",
+    });
+
+    await expect(
+      envAgnosticStore.upsertInvoice({
+        invoice_id: "inv_immutable_env",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+      }),
+    ).rejects.toThrow(PaymosEnvironmentMismatchError);
+    expect(supabase.tables.get("paymos_invoices")?.get("inv_immutable_env")?.status).toBe(
+      "awaiting_payment",
+    );
+    expect(supabase.tables.get("paymos_invoices")?.get("inv_immutable_env")?.is_test).toBe(false);
+
+    // 4. End-to-end handler + live store returns 403 environment_mismatch on signed sandbox invoice.paid
+    const onEvent = vi.fn();
+    const handler = createPaymosWebhookHandler({
+      webhookSecret: "whsec_live_sync_secret",
+      nowSeconds: 1700000100,
+      store,
+      onEvent,
+      logger: {},
+    });
+    const rawBody = JSON.stringify(sandboxPaidEvent);
+    const signed = await signWebhook({
+      secret: "whsec_live_sync_secret",
+      timestamp: 1700000100,
+      rawBody,
+    });
+    const res = await handler(
+      new Request("https://example.supabase.co/functions/v1/paymos-webhook", {
+        method: "POST",
+        headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header },
+        body: rawBody,
+      }),
+    );
+    expect(res.status).toBe(403);
+    expect((await res.json()).code).toBe("environment_mismatch");
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(supabase.tables.get("paymos_invoices")?.has("inv_sbx_blocked")).toBe(false);
   });
 });

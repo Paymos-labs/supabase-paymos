@@ -19,8 +19,10 @@ import { parseWebhookSignatureHeader, verifyWebhookSignature } from "./crypto.js
 import {
   PaymosApiError,
   PaymosConfigurationError,
+  PaymosEnvironmentMismatchError,
   createProblemResponse,
   redactSecrets,
+  type PaymosEnvironment,
   type PaymosLogger,
 } from "./errors.js";
 import type { SupabasePaymosStore } from "./supabaseSync.js";
@@ -108,6 +110,36 @@ export interface PaymosWebhookHandlerOptions<TData = Record<string, unknown>> {
    * Empty, missing, or throwing secrets fail closed with uniform `401 invalid_signature`.
    */
   webhookSecret?: PaymosWebhookSecretResolver;
+  /**
+   * Expected Paymos environment (`"live"` or `"sandbox"`) or async resolver.
+   * When omitted and `apiKey` is provided, derived from the API key prefix (`pk_live_*`/`rk_live_*`
+   * -> `"live"`, `pk_test_*`/`rk_test_*` -> `"sandbox"`). Mismatches fail closed with `403 environment_mismatch`.
+   */
+  expectedEnvironment?:
+    | PaymosEnvironment
+    | null
+    | undefined
+    | ((
+        request: Request,
+      ) => PaymosEnvironment | string | null | undefined | Promise<PaymosEnvironment | string | null | undefined>);
+  /**
+   * Optional Paymos API key (`pk_live_*`, `pk_test_*`, `rk_live_*`, `rk_test_*`) or async resolver
+   * used to derive `expectedEnvironment` when `expectedEnvironment` is not set explicitly.
+   */
+  apiKey?:
+    | string
+    | null
+    | undefined
+    | ((request: Request) => string | null | undefined | Promise<string | null | undefined>);
+  /**
+   * Optional Paymos project identifier (`prj_*`) or async resolver. When configured, events
+   * carrying a missing or mismatched `data.project_id` fail closed with `403 project_mismatch`.
+   */
+  projectId?:
+    | string
+    | null
+    | undefined
+    | ((request: Request) => string | null | undefined | Promise<string | null | undefined>);
   /** Replay window tolerance in seconds (`0..86400`, defaults to `300`). Invalid values fail closed with `401 invalid_signature`. */
   toleranceSeconds?: number;
   /** Header carrying the Paymos signature. Defaults to `"X-Webhook-Signature"`. */
@@ -804,6 +836,52 @@ export function createPaymosCheckoutHandler(
   };
 }
 
+function parseExpectedEnvironment(raw: unknown): PaymosEnvironment | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new PaymosConfigurationError('expectedEnvironment must be either "live" or "sandbox".');
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  if (trimmed === "live" || trimmed === "sandbox") {
+    return trimmed;
+  }
+  throw new PaymosConfigurationError('expectedEnvironment must be either "live" or "sandbox".');
+}
+
+function deriveEnvironmentFromApiKey(rawKey: unknown): PaymosEnvironment | null {
+  if (rawKey === undefined || rawKey === null) {
+    return null;
+  }
+  if (typeof rawKey !== "string") {
+    throw new PaymosConfigurationError("apiKey must be a string.");
+  }
+  const trimmed = rawKey.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  if (
+    (trimmed.startsWith("pk_live_") && trimmed.length > "pk_live_".length) ||
+    (trimmed.startsWith("rk_live_") && trimmed.length > "rk_live_".length)
+  ) {
+    return "live";
+  }
+  if (
+    (trimmed.startsWith("pk_test_") && trimmed.length > "pk_test_".length) ||
+    (trimmed.startsWith("rk_test_") && trimmed.length > "rk_test_".length)
+  ) {
+    return "sandbox";
+  }
+  throw new PaymosConfigurationError(
+    'apiKey must start with "pk_live_", "pk_test_", "rk_live_", or "rk_test_".',
+    { secrets: [trimmed] },
+  );
+}
+
 /**
  * Creates a fail-closed Supabase Edge Function handler for Paymos webhook deliveries.
  *
@@ -812,7 +890,10 @@ export function createPaymosCheckoutHandler(
  * - Returns byte-identical `401 invalid_signature` RFC 9457 `ProblemDetails` across missing/empty
  *   secret, bad tolerance, invalid clock, missing/malformed header, stale timestamp, and HMAC
  *   mismatch (logging redacted diagnostics server-side ONLY).
- * - Validates strict UTF-8, JSON object shape, and Paymos envelope (`400 invalid_payload`).
+ * - Validates strict UTF-8, JSON object shape, Paymos envelope, and strict boolean `data.is_test`
+ *   (`400 invalid_payload`).
+ * - Enforces active environment (`expectedEnvironment` / `apiKey` / `store.expectedEnvironment`)
+ *   with `403 environment_mismatch` and optional `projectId` binding with `403 project_mismatch`.
  * - Supports idempotent Postgres deduplication (`store` / `persistEvent`) and returns `200 {"received":true}`.
  */
 export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
@@ -827,6 +908,49 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     throw new PaymosConfigurationError(
       "createPaymosWebhookHandler() maxBodyBytes must be a positive integer.",
     );
+  }
+
+  const staticEnvCandidates = new Set<PaymosEnvironment>();
+  if (
+    options.expectedEnvironment !== undefined &&
+    options.expectedEnvironment !== null &&
+    typeof options.expectedEnvironment !== "function"
+  ) {
+    if (options.expectedEnvironment !== "live" && options.expectedEnvironment !== "sandbox") {
+      throw new PaymosConfigurationError(
+        'createPaymosWebhookHandler() expectedEnvironment must be either "live" or "sandbox".',
+      );
+    }
+    staticEnvCandidates.add(options.expectedEnvironment);
+  }
+  if (
+    options.apiKey !== undefined &&
+    options.apiKey !== null &&
+    typeof options.apiKey !== "function"
+  ) {
+    const derived = deriveEnvironmentFromApiKey(options.apiKey);
+    if (derived !== null) {
+      staticEnvCandidates.add(derived);
+    }
+  }
+  if (options.store?.expectedEnvironment !== undefined) {
+    staticEnvCandidates.add(options.store.expectedEnvironment);
+  }
+  if (staticEnvCandidates.size > 1) {
+    throw new PaymosConfigurationError(
+      "createPaymosWebhookHandler() expectedEnvironment, apiKey, and store.expectedEnvironment must agree.",
+    );
+  }
+  if (
+    options.projectId !== undefined &&
+    options.projectId !== null &&
+    typeof options.projectId !== "function"
+  ) {
+    if (typeof options.projectId !== "string" || options.projectId.trim() === "") {
+      throw new PaymosConfigurationError(
+        "createPaymosWebhookHandler() projectId must be a non-empty string.",
+      );
+    }
   }
 
   return async (request: Request): Promise<Response> => {
@@ -1044,6 +1168,139 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     }
 
     const event = parsed as PaymosWebhookEvent<TData>;
+    const eventData = event.data as Record<string, unknown>;
+    if (typeof eventData.is_test !== "boolean") {
+      logServerDiagnostic(
+        options.logger,
+        "warn",
+        "Verified Paymos webhook payload is missing a strict boolean data.is_test field.",
+        { code: "invalid_is_test", eventId: event.event_id, eventType: event.event_type },
+        secretRedactionList,
+      );
+      return createProblemResponse(400, "invalid_payload", "Invalid Paymos webhook payload.");
+    }
+    const webhookIsTest: boolean = eventData.is_test;
+
+    let effectiveEnv: PaymosEnvironment = "live";
+    let resolvedProjectId: string | null = null;
+    try {
+      const rawExpectedEnv =
+        typeof options.expectedEnvironment === "function"
+          ? await options.expectedEnvironment(request)
+          : options.expectedEnvironment;
+      const rawApiKey =
+        typeof options.apiKey === "function"
+          ? await options.apiKey(request)
+          : options.apiKey;
+      if (typeof rawApiKey === "string" && rawApiKey.trim() !== "") {
+        secretRedactionList.push(rawApiKey.trim());
+      }
+      const rawProjectId =
+        typeof options.projectId === "function"
+          ? await options.projectId(request)
+          : options.projectId;
+
+      const envCandidates = new Set<PaymosEnvironment>();
+      const parsedExplicitEnv = parseExpectedEnvironment(rawExpectedEnv);
+      if (parsedExplicitEnv !== null) {
+        envCandidates.add(parsedExplicitEnv);
+      }
+      const parsedKeyEnv = deriveEnvironmentFromApiKey(rawApiKey);
+      if (parsedKeyEnv !== null) {
+        envCandidates.add(parsedKeyEnv);
+      }
+      if (options.store?.expectedEnvironment !== undefined) {
+        envCandidates.add(options.store.expectedEnvironment);
+      }
+      if (envCandidates.size > 1) {
+        throw new PaymosConfigurationError(
+          "Conflicting Paymos expectedEnvironment, apiKey, and store.expectedEnvironment settings.",
+        );
+      }
+      // Fail closed to "live" when no environment source is explicitly supplied so a
+      // default handler can never accept sandbox/testnet deliveries into production.
+      effectiveEnv = envCandidates.size === 1 ? ([...envCandidates][0] as PaymosEnvironment) : "live";
+
+      if (rawProjectId !== undefined && rawProjectId !== null) {
+        if (typeof rawProjectId !== "string") {
+          throw new PaymosConfigurationError("projectId must be a string.");
+        }
+        const trimmedProjectId = rawProjectId.trim();
+        if (trimmedProjectId !== "") {
+          resolvedProjectId = trimmedProjectId;
+        }
+      }
+    } catch (cause) {
+      logServerDiagnostic(
+        options.logger,
+        "error",
+        "Invalid Paymos webhook environment or project configuration.",
+        {
+          eventId: event.event_id,
+          reason: diagnosticReason(cause, secretRedactionList),
+        },
+        secretRedactionList,
+      );
+      return createProblemResponse(
+        500,
+        "webhook_processing_failed",
+        "Failed to process Paymos webhook event.",
+      );
+    }
+
+    if (effectiveEnv !== null) {
+      const expectedIsTest = effectiveEnv === "sandbox";
+      if (webhookIsTest !== expectedIsTest) {
+        logServerDiagnostic(
+          options.logger,
+          "warn",
+          "Verified Paymos webhook rejected due to environment mismatch.",
+          {
+            code: "environment_mismatch",
+            eventId: event.event_id,
+            eventType: event.event_type,
+            expectedEnvironment: effectiveEnv,
+            webhookIsTest,
+          },
+          secretRedactionList,
+        );
+        return createProblemResponse(
+          403,
+          "environment_mismatch",
+          "Webhook event environment does not match the configured Paymos environment.",
+        );
+      }
+    }
+
+    if (resolvedProjectId !== null) {
+      const requiresProjectBinding =
+        event.event_type.startsWith("invoice.") ||
+        event.event_type.startsWith("payment_channel.") ||
+        Object.prototype.hasOwnProperty.call(eventData, "project_id");
+      if (requiresProjectBinding) {
+        const incomingProjectId =
+          typeof eventData.project_id === "string" ? eventData.project_id.trim() : "";
+        if (incomingProjectId !== resolvedProjectId) {
+          logServerDiagnostic(
+            options.logger,
+            "warn",
+            "Verified Paymos webhook rejected due to project_id mismatch.",
+            {
+              code: "project_mismatch",
+              eventId: event.event_id,
+              eventType: event.event_type,
+            },
+            secretRedactionList,
+          );
+          return createProblemResponse(
+            403,
+            "project_mismatch",
+            "Webhook event project_id does not match the configured Paymos project.",
+          );
+        }
+      }
+    }
+
     const baseContext: Omit<PaymosWebhookContext, "duplicate"> = {
       request,
       rawBody,
@@ -1115,6 +1372,25 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
             secretRedactionList,
           );
         }
+      }
+      if (cause instanceof PaymosEnvironmentMismatchError) {
+        logServerDiagnostic(
+          options.logger,
+          "warn",
+          "Paymos webhook rejected due to environment mismatch during persistence.",
+          {
+            code: "environment_mismatch",
+            eventId: event.event_id,
+            eventType: event.event_type,
+            reason: diagnosticReason(cause, secretRedactionList),
+          },
+          secretRedactionList,
+        );
+        return createProblemResponse(
+          403,
+          "environment_mismatch",
+          "Webhook event environment does not match the configured Paymos environment.",
+        );
       }
       logServerDiagnostic(
         options.logger,

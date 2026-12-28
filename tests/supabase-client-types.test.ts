@@ -179,7 +179,7 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
       event_type: "invoice.paid",
       version: 1,
       occurred_at: 1700000000,
-      data: { invoice_id: "inv_real_1", status: "paid", is_final: true },
+      data: { invoice_id: "inv_real_1", status: "paid", is_final: true, is_test: false },
     });
     expect(claim).toEqual({ inserted: true, duplicate: false, eventId: "evt_real_1" });
 
@@ -188,14 +188,14 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
       event_type: "invoice.paid",
       version: 1,
       occurred_at: 1700000000,
-      data: { invoice_id: "inv_real_1", project_id: "prj_1", status: "paid", is_final: true },
+      data: { invoice_id: "inv_real_1", project_id: "prj_1", status: "paid", is_final: true, is_test: false },
     });
     await store.markWebhookEventProcessed("evt_real_1");
     await store.releaseWebhookEventClaim("evt_real_1");
 
     expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
       "POST /rest/v1/paymos_webhook_events?on_conflict=event_id&select=event_id",
-      "GET /rest/v1/paymos_invoices?select=invoice_id%2Cstatus%2Cis_final%2Clast_event_occurred_at%2Cpaid_late_at_unix%2Cproject_id%2Cexternal_order_id%2Camount%2Ccurrency&invoice_id=eq.inv_real_1",
+      "GET /rest/v1/paymos_invoices?select=invoice_id%2Cstatus%2Cis_final%2Cis_test%2Clast_event_occurred_at%2Cpaid_late_at_unix%2Cproject_id%2Cexternal_order_id%2Camount%2Ccurrency&invoice_id=eq.inv_real_1",
       "POST /rest/v1/paymos_invoices?on_conflict=invoice_id",
       "PATCH /rest/v1/paymos_webhook_events?event_id=eq.evt_real_1",
       "DELETE /rest/v1/paymos_webhook_events?event_id=eq.evt_real_1&processed_at=is.null",

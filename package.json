@@ -1,6 +1,6 @@
 {
   "name": "@paymos/supabase",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Supabase Edge Functions and Postgres integration for Paymos custodial crypto payment processing — Web Crypto HMAC-SHA256 Merchant API client, RFC 9457 ProblemDetails handlers, raw-body webhook verification, and RLS-hardened Postgres sync.",
   "keywords": [
     "supabase",

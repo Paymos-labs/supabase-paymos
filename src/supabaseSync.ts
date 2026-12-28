@@ -1,6 +1,11 @@
 import type { Invoice, PaymosWebhookEvent } from "./client.js";
 import { isTerminalInvoiceStatus, type PaymosInvoiceStatus } from "./constants.js";
-import { PaymosConfigurationError, PaymosError } from "./errors.js";
+import {
+  PaymosConfigurationError,
+  PaymosEnvironmentMismatchError,
+  PaymosError,
+  type PaymosEnvironment,
+} from "./errors.js";
 
 export interface SupabaseErrorLike {
   code?: string;
@@ -67,6 +72,8 @@ export interface SupabasePaymosStoreOptions {
   webhookEventsTable?: string;
   /** Postgres table name for synced Paymos invoices. Defaults to `"paymos_invoices"`. */
   invoicesTable?: string;
+  /** Optional expected Paymos environment (`"live"` or `"sandbox"`). Rejects mismatched `is_test` fail-closed. */
+  expectedEnvironment?: PaymosEnvironment;
 }
 
 export interface RecordWebhookEventResult {
@@ -126,6 +133,7 @@ interface ExistingInvoiceRow {
   invoice_id: string;
   status: string;
   is_final: boolean;
+  is_test: boolean | null;
   last_event_occurred_at: number | null;
   paid_late_at_unix: number | null;
   project_id: string | null;
@@ -214,11 +222,21 @@ export class SupabasePaymosStore {
   readonly #client: SupabaseClientLike;
   readonly #webhookEventsTable: string;
   readonly #invoicesTable: string;
+  readonly #expectedEnvironment: PaymosEnvironment | undefined;
 
   constructor(client: SupabaseClientLike, options?: SupabasePaymosStoreOptions) {
     if (!client || typeof client.from !== "function") {
       throw new PaymosConfigurationError(
         "SupabasePaymosStore requires a Supabase client with a from(table) method.",
+      );
+    }
+    if (
+      options?.expectedEnvironment !== undefined &&
+      options.expectedEnvironment !== "live" &&
+      options.expectedEnvironment !== "sandbox"
+    ) {
+      throw new PaymosConfigurationError(
+        'expectedEnvironment must be either "live" or "sandbox".',
       );
     }
     this.#client = client;
@@ -230,6 +248,7 @@ export class SupabasePaymosStore {
       options?.invoicesTable ?? DEFAULT_INVOICES_TABLE,
       "invoicesTable",
     );
+    this.#expectedEnvironment = options?.expectedEnvironment;
   }
 
   get webhookEventsTable(): string {
@@ -238,6 +257,25 @@ export class SupabasePaymosStore {
 
   get invoicesTable(): string {
     return this.#invoicesTable;
+  }
+
+  get expectedEnvironment(): PaymosEnvironment | undefined {
+    return this.#expectedEnvironment;
+  }
+
+  #assertStrictIsTest(isTest: unknown, context: string): boolean {
+    if (typeof isTest !== "boolean") {
+      throw new TypeError(`${context} requires a strict boolean is_test value.`);
+    }
+    if (this.#expectedEnvironment !== undefined) {
+      const expectedIsTest = this.#expectedEnvironment === "sandbox";
+      if (isTest !== expectedIsTest) {
+        throw new PaymosEnvironmentMismatchError(
+          `${context} rejected due to environment mismatch: expected ${this.#expectedEnvironment} (is_test=${String(expectedIsTest)}), received is_test=${String(isTest)}.`,
+        );
+      }
+    }
+    return isTest;
   }
 
   /**
@@ -249,11 +287,12 @@ export class SupabasePaymosStore {
    *   remains from a prior crashed attempt so Paymos retries can complete fulfillment.
    */
   async recordWebhookEvent(event: PaymosWebhookEvent<unknown>): Promise<RecordWebhookEventResult> {
-    const data = asRecord(event.data) ?? {};
-    const invoiceId = asNonEmptyString(data.invoice_id);
-    const withdrawalId = asNonEmptyString(data.withdrawal_id);
+    const data = asRecord(event.data);
+    const isTest = this.#assertStrictIsTest(data?.is_test, "recordWebhookEvent");
+    const invoiceId = asNonEmptyString(data?.invoice_id);
+    const withdrawalId = asNonEmptyString(data?.withdrawal_id);
     const depositId = event.event_type.startsWith("payment_channel.deposit.")
-      ? asNonEmptyString(data.id)
+      ? asNonEmptyString(data?.id)
       : null;
 
     const row: Record<string, unknown> = {
@@ -264,7 +303,7 @@ export class SupabasePaymosStore {
       invoice_id: invoiceId,
       withdrawal_id: withdrawalId,
       payment_channel_deposit_id: depositId,
-      is_test: data.is_test === true,
+      is_test: isTest,
       payload: event,
       processed_at: null,
     };
@@ -367,7 +406,7 @@ export class SupabasePaymosStore {
     const existingRes = await this.#client
       .from(this.#invoicesTable)
       .select(
-        "invoice_id,status,is_final,last_event_occurred_at,paid_late_at_unix,project_id,external_order_id,amount,currency",
+        "invoice_id,status,is_final,is_test,last_event_occurred_at,paid_late_at_unix,project_id,external_order_id,amount,currency",
       )
       .filter("invoice_id", "eq", invoiceId)
       .maybeSingle();
@@ -380,7 +419,8 @@ export class SupabasePaymosStore {
 
   /**
    * Upserts a Paymos invoice row while rejecting out-of-order overwrites of terminal statuses
-   * (`paid`, `paid_over`, `underpaid`, `expired`, `cancelled`) and stale non-terminal regressions.
+   * (`paid`, `paid_over`, `underpaid`, `expired`, `cancelled`), stale non-terminal regressions,
+   * missing/non-boolean `is_test`, environment mismatches, and `is_test` mutation on existing rows.
    */
   async upsertInvoice(input: UpsertPaymosInvoiceInput): Promise<UpsertInvoiceResult> {
     const invoiceId = asNonEmptyString(input.invoice_id);
@@ -391,12 +431,24 @@ export class SupabasePaymosStore {
     if (!nextStatus) {
       throw new TypeError("status must be a non-empty string.");
     }
+    const incomingIsTest = this.#assertStrictIsTest(input.is_test, "upsertInvoice");
 
     const existing = await this.#fetchExistingInvoice(invoiceId);
     const incomingTerminal = input.is_final === true || isTerminalInvoiceStatus(nextStatus);
     const nowIso = new Date().toISOString();
 
     if (existing !== null) {
+      if (typeof existing.is_test !== "boolean") {
+        throw new PaymosEnvironmentMismatchError(
+          `Existing Paymos invoice ${invoiceId} is missing a boolean is_test flag.`,
+        );
+      }
+      if (existing.is_test !== incomingIsTest) {
+        throw new PaymosEnvironmentMismatchError(
+          `Cannot mutate is_test on Paymos invoice ${invoiceId} from ${String(existing.is_test)} to ${String(incomingIsTest)}.`,
+        );
+      }
+
       const existingTerminal =
         existing.is_final === true || isTerminalInvoiceStatus(existing.status);
 
@@ -494,13 +546,13 @@ export class SupabasePaymosStore {
       external_order_id: input.external_order_id ?? existing?.external_order_id ?? invoiceId,
       status: nextStatus,
       is_final: incomingTerminal,
+      is_test: incomingIsTest,
       amount: input.amount ?? existing?.amount ?? "0",
       currency: input.currency ?? existing?.currency ?? "",
       updated_at: nowIso,
     };
 
     if (input.client_id !== undefined) row.client_id = input.client_id;
-    if (input.is_test !== undefined) row.is_test = input.is_test;
     if (input.network !== undefined) row.network = input.network;
     if (input.payment_url !== undefined) row.payment_url = input.payment_url;
     if (input.payment_currency !== undefined) row.payment_currency = input.payment_currency;
@@ -607,6 +659,8 @@ export class SupabasePaymosStore {
       return null;
     }
 
+    const isTest = this.#assertStrictIsTest(data.is_test, "syncInvoiceFromWebhook");
+
     const order = asRecord(data.order);
     const payment = asRecord(data.payment);
 
@@ -624,7 +678,7 @@ export class SupabasePaymosStore {
         typeof data.is_final === "boolean"
           ? data.is_final
           : isTerminalInvoiceStatus(resolvedStatus),
-      is_test: typeof data.is_test === "boolean" ? data.is_test : undefined,
+      is_test: isTest,
       amount: asNonEmptyString(order?.amount) ?? asNonEmptyString(data.amount) ?? undefined,
       currency:
         asNonEmptyString(order?.currency) ??

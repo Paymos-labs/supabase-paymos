@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
   PROBLEM_CONTENT_TYPE,
+  PaymosConfigurationError,
   createPaymosWebhookHandler,
   signWebhook,
   type PaymosLogger,
@@ -10,7 +11,7 @@ import {
 const SECRET = "whsec_test_secret";
 const NOW = 1700000000;
 const VALID_BODY =
-  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","status":"paid","is_final":true}}';
+  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","project_id":"prj_1","status":"paid","is_final":true,"is_test":false}}';
 
 const EXPECTED_401_OBJECT = {
   type: "https://paymos.io/docs/errors/codes#invalid_signature",
@@ -438,5 +439,166 @@ describe("createPaymosWebhookHandler — anti-oracle & RFC 9457 ProblemDetails",
     expect(second.status).toBe(200);
     expect(await second.json()).toEqual({ received: true });
     expect(onEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects missing or non-boolean data.is_test fail-closed with 400 invalid_payload", async () => {
+    const onEvent = vi.fn();
+    const persistEvent = vi.fn();
+    const handler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      expectedEnvironment: "live",
+      nowSeconds: NOW,
+      persistEvent,
+      onEvent,
+      logger: {},
+    });
+
+    const badDataPayloads: Array<{ label: string; data: Record<string, unknown> }> = [
+      { label: "missing is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true } },
+      { label: "null is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true, is_test: null } },
+      { label: "string 'false' is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true, is_test: "false" } },
+      { label: "string 'true' is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true, is_test: "true" } },
+      { label: "numeric 0 is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true, is_test: 0 } },
+      { label: "numeric 1 is_test", data: { invoice_id: "inv_1", status: "paid", is_final: true, is_test: 1 } },
+    ];
+
+    for (const tc of badDataPayloads) {
+      const rawBody = JSON.stringify({
+        event_id: `evt_bad_${tc.label.replace(/\s+/g, "_")}`,
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: NOW,
+        data: tc.data,
+      });
+      const signed = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody });
+      const res = await handler(
+        makeWebhookRequest(rawBody, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header }),
+      );
+      expect(res.status, tc.label).toBe(400);
+      expect(res.headers.get("content-type"), tc.label).toBe(PROBLEM_CONTENT_TYPE);
+      expect((await res.json()).code, tc.label).toBe("invalid_payload");
+    }
+
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(persistEvent).not.toHaveBeenCalled();
+  });
+
+  it("rejects cross-environment webhooks with 403 environment_mismatch and foreign projects with 403 project_mismatch", async () => {
+    const onEvent = vi.fn();
+    const liveHandler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      expectedEnvironment: "live",
+      projectId: "prj_live_1",
+      nowSeconds: NOW,
+      onEvent,
+      logger: {},
+    });
+
+    // Signed sandbox invoice.paid hitting live handler -> 403 environment_mismatch
+    const sandboxPaid = JSON.stringify({
+      event_id: "evt_sbx_in_live",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: NOW,
+      data: {
+        invoice_id: "inv_sbx_1",
+        project_id: "prj_live_1",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+      },
+    });
+    const signedSbx = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: sandboxPaid });
+    const sbxRes = await liveHandler(
+      makeWebhookRequest(sandboxPaid, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signedSbx.header }),
+    );
+    expect(sbxRes.status).toBe(403);
+    expect(sbxRes.headers.get("content-type")).toBe(PROBLEM_CONTENT_TYPE);
+    expect((await sbxRes.json()).code).toBe("environment_mismatch");
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Environment derived automatically from apiKey (pk_live_*) also rejects sandbox webhook with 403
+    const apiKeyLiveHandler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      apiKey: "pk_live_example_key",
+      nowSeconds: NOW,
+      onEvent,
+      logger: {},
+    });
+    const keyRes = await apiKeyLiveHandler(
+      makeWebhookRequest(sandboxPaid, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signedSbx.header }),
+    );
+    expect(keyRes.status).toBe(403);
+    expect((await keyRes.json()).code).toBe("environment_mismatch");
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Live webhook with foreign project_id -> 403 project_mismatch
+    const foreignProjectBody = JSON.stringify({
+      event_id: "evt_foreign_proj",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: NOW,
+      data: {
+        invoice_id: "inv_live_2",
+        project_id: "prj_other_999",
+        status: "paid",
+        is_final: true,
+        is_test: false,
+      },
+    });
+    const signedForeign = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: foreignProjectBody });
+    const foreignRes = await liveHandler(
+      makeWebhookRequest(foreignProjectBody, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signedForeign.header }),
+    );
+    expect(foreignRes.status).toBe(403);
+    expect((await foreignRes.json()).code).toBe("project_mismatch");
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Genuine live webhook with matching project_id succeeds
+    const validLiveBody = JSON.stringify({
+      event_id: "evt_valid_live",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: NOW,
+      data: {
+        invoice_id: "inv_live_ok",
+        project_id: "prj_live_1",
+        status: "paid",
+        is_final: true,
+        is_test: false,
+      },
+    });
+    const signedLive = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: validLiveBody });
+    const liveOk = await liveHandler(
+      makeWebhookRequest(validLiveBody, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signedLive.header }),
+    );
+    expect(liveOk.status).toBe(200);
+    expect(await liveOk.json()).toEqual({ received: true });
+    expect(onEvent).toHaveBeenCalledTimes(1);
+
+    // Conflicting static expectedEnvironment + apiKey throws PaymosConfigurationError
+    expect(() =>
+      createPaymosWebhookHandler({
+        webhookSecret: SECRET,
+        expectedEnvironment: "live",
+        apiKey: "pk_test_conflicting",
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    // Default handler with NO expectedEnvironment/apiKey/store fails closed to "live"
+    // and rejects signed sandbox webhooks (is_test: true) with 403 environment_mismatch.
+    const defaultOnEvent = vi.fn();
+    const defaultHandler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      nowSeconds: NOW,
+      onEvent: defaultOnEvent,
+      logger: {},
+    });
+    const defaultSbxRes = await defaultHandler(
+      makeWebhookRequest(sandboxPaid, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signedSbx.header }),
+    );
+    expect(defaultSbxRes.status).toBe(403);
+    expect((await defaultSbxRes.json()).code).toBe("environment_mismatch");
+    expect(defaultOnEvent).not.toHaveBeenCalled();
   });
 });

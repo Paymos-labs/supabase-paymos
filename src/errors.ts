@@ -294,7 +294,11 @@ export class PaymosError extends Error {
   }
 }
 
+export type PaymosEnvironment = "live" | "sandbox";
+
 export class PaymosConfigurationError extends PaymosError {}
+
+export class PaymosEnvironmentMismatchError extends PaymosError {}
 
 export class PaymosApiError extends PaymosError {
   readonly status: number;
