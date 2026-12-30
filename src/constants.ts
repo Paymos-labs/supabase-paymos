@@ -1,5 +1,5 @@
 export const PAYMOS_API_BASE_URL = "https://api.paymos.io" as const;
-export const PAYMOS_USER_AGENT = "paymos-supabase/1.0.2" as const;
+export const PAYMOS_USER_AGENT = "paymos-supabase/1.0.3" as const;
 export const PAYMOS_TIMESTAMP_HEADER = "X-Request-Timestamp" as const;
 export const PAYMOS_WEBHOOK_SIGNATURE_HEADER = "X-Webhook-Signature" as const;
 export const PROBLEM_CONTENT_TYPE = "application/problem+json; charset=utf-8" as const;

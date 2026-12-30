@@ -10,16 +10,22 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
+  PaymosConfigurationError,
   SupabasePaymosStore,
   createPaymosWebhookHandler,
   type PaymosEnvironment,
-} from "npm:@paymos/supabase@1.0.2";
+} from "npm:@paymos/supabase@1.0.3";
 
 const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").trim();
 const serviceRoleKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
 
 const rawEnvironment = (Deno.env.get("PAYMOS_ENVIRONMENT") ?? "").trim().toLowerCase();
 const configuredApiKey = (Deno.env.get("PAYMOS_API_KEY") ?? "").trim();
+if (rawEnvironment !== "" && rawEnvironment !== "sandbox" && rawEnvironment !== "live") {
+  throw new PaymosConfigurationError(
+    'PAYMOS_ENVIRONMENT must be either "live" or "sandbox" when set.',
+  );
+}
 const expectedEnvironment: PaymosEnvironment =
   rawEnvironment === "sandbox" || rawEnvironment === "live"
     ? rawEnvironment

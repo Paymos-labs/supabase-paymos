@@ -181,7 +181,13 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
       occurred_at: 1700000000,
       data: { invoice_id: "inv_real_1", status: "paid", is_final: true, is_test: false },
     });
-    expect(claim).toEqual({ inserted: true, duplicate: false, eventId: "evt_real_1" });
+    expect(claim).toEqual({
+      inserted: true,
+      duplicate: false,
+      eventId: "evt_real_1",
+      receivedAt: expect.any(String),
+    });
+    expect(Number.isFinite(Date.parse(claim.receivedAt!))).toBe(true);
 
     await store.syncInvoiceFromWebhook({
       event_id: "evt_real_1",
@@ -192,6 +198,7 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
     });
     await store.markWebhookEventProcessed("evt_real_1");
     await store.releaseWebhookEventClaim("evt_real_1");
+    await store.releaseWebhookEventClaim("evt_real_1", claim.receivedAt);
 
     expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
       "POST /rest/v1/paymos_webhook_events?on_conflict=event_id&select=event_id",
@@ -199,6 +206,7 @@ describe("@supabase/supabase-js@2 structural assignability", () => {
       "POST /rest/v1/paymos_invoices?on_conflict=invoice_id",
       "PATCH /rest/v1/paymos_webhook_events?event_id=eq.evt_real_1",
       "DELETE /rest/v1/paymos_webhook_events?event_id=eq.evt_real_1&processed_at=is.null",
+      `DELETE /rest/v1/paymos_webhook_events?event_id=eq.evt_real_1&received_at=eq.${encodeURIComponent(claim.receivedAt!)}&processed_at=is.null`,
     ]);
     expect(requests[0]?.prefer).toContain("ignore-duplicates");
   });

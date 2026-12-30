@@ -15,7 +15,8 @@ import {
   createProblemResponse,
   redactSecrets,
   type PaymosEdgeHandler,
-} from "npm:@paymos/supabase@1.0.2";
+  type PaymosEnvironment,
+} from "npm:@paymos/supabase@1.0.3";
 
 let cachedHandler: PaymosEdgeHandler | null = null;
 
@@ -55,7 +56,12 @@ function getCheckoutHandler(): PaymosEdgeHandler {
     apiSecret: paymosApiSecret,
   });
 
-  const store = new SupabasePaymosStore(supabaseAdmin);
+  const expectedEnvironment: PaymosEnvironment =
+    paymosApiKey.startsWith("pk_test_") || paymosApiKey.startsWith("rk_test_")
+      ? "sandbox"
+      : "live";
+
+  const store = new SupabasePaymosStore(supabaseAdmin, { expectedEnvironment });
 
   cachedHandler = createPaymosCheckoutHandler({
     client: paymosClient,

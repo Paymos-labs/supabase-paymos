@@ -43,13 +43,8 @@ export interface SupabaseUpdateFilterLike {
 }
 
 export interface SupabaseDeleteFilterLike {
-  filter(
-    column: string,
-    operator: string,
-    value: unknown,
-  ): {
-    is(column: string, value: null): PromiseLike<SupabaseQueryResult<unknown>>;
-  };
+  filter(column: string, operator: string, value: unknown): SupabaseDeleteFilterLike;
+  is(column: string, value: null): PromiseLike<SupabaseQueryResult<unknown>>;
 }
 
 export interface SupabaseTableClientLike {
@@ -74,12 +69,21 @@ export interface SupabasePaymosStoreOptions {
   invoicesTable?: string;
   /** Optional expected Paymos environment (`"live"` or `"sandbox"`). Rejects mismatched `is_test` fail-closed. */
   expectedEnvironment?: PaymosEnvironment;
+  /**
+   * Lease duration in seconds for an uncommitted (`processed_at IS NULL`) webhook claim before
+   * another worker may reclaim it after a crash. Defaults to `120` seconds.
+   */
+  claimLeaseSeconds?: number;
+  /** Optional clock returning current Unix time in milliseconds (primarily for deterministic tests). */
+  clock?: () => number;
 }
 
 export interface RecordWebhookEventResult {
   readonly inserted: boolean;
   readonly duplicate: boolean;
+  readonly inProgress?: boolean;
   readonly eventId: string;
+  readonly receivedAt?: string;
 }
 
 export interface UpsertPaymosInvoiceInput {
@@ -125,6 +129,7 @@ export interface UpsertInvoiceResult {
 
 export interface SyncWebhookEventResult {
   readonly duplicate: boolean;
+  readonly inProgress?: boolean;
   readonly eventId: string;
   readonly invoiceSync: UpsertInvoiceResult | null;
 }
@@ -145,11 +150,13 @@ interface ExistingInvoiceRow {
 interface ExistingWebhookEventRow {
   event_id: string;
   processed_at: string | null;
+  received_at?: string | null;
 }
 
 const SAFE_SQL_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 const DEFAULT_WEBHOOK_EVENTS_TABLE = "paymos_webhook_events";
 const DEFAULT_INVOICES_TABLE = "paymos_invoices";
+const DEFAULT_CLAIM_LEASE_SECONDS = 120;
 const PG_UNIQUE_VIOLATION = "23505";
 const PG_CHECK_VIOLATION = "23514";
 
@@ -223,6 +230,8 @@ export class SupabasePaymosStore {
   readonly #webhookEventsTable: string;
   readonly #invoicesTable: string;
   readonly #expectedEnvironment: PaymosEnvironment | undefined;
+  readonly #claimLeaseMs: number;
+  readonly #clock: () => number;
 
   constructor(client: SupabaseClientLike, options?: SupabasePaymosStoreOptions) {
     if (!client || typeof client.from !== "function") {
@@ -239,6 +248,14 @@ export class SupabasePaymosStore {
         'expectedEnvironment must be either "live" or "sandbox".',
       );
     }
+    const claimLeaseSeconds = options?.claimLeaseSeconds ?? DEFAULT_CLAIM_LEASE_SECONDS;
+    if (
+      typeof claimLeaseSeconds !== "number" ||
+      !Number.isFinite(claimLeaseSeconds) ||
+      claimLeaseSeconds <= 0
+    ) {
+      throw new PaymosConfigurationError("claimLeaseSeconds must be a positive finite number.");
+    }
     this.#client = client;
     this.#webhookEventsTable = validateTableName(
       options?.webhookEventsTable ?? DEFAULT_WEBHOOK_EVENTS_TABLE,
@@ -249,6 +266,8 @@ export class SupabasePaymosStore {
       "invoicesTable",
     );
     this.#expectedEnvironment = options?.expectedEnvironment;
+    this.#claimLeaseMs = Math.max(1, Math.floor(claimLeaseSeconds * 1000));
+    this.#clock = options?.clock ?? Date.now;
   }
 
   get webhookEventsTable(): string {
@@ -282,9 +301,12 @@ export class SupabasePaymosStore {
    * Atomically claims a verified Paymos webhook event by `event_id` with `processed_at = null`.
    *
    * If `event_id` already exists:
-   * - Returns `{ inserted: false, duplicate: true }` ONLY when `processed_at IS NOT NULL`.
-   * - Returns `{ inserted: false, duplicate: false }` when an uncommitted row (`processed_at IS NULL`)
-   *   remains from a prior crashed attempt so Paymos retries can complete fulfillment.
+   * - Returns `{ inserted: false, duplicate: true, inProgress: false }` when `processed_at IS NOT NULL`.
+   * - Returns `{ inserted: false, duplicate: false, inProgress: true }` when an uncommitted row
+   *   (`processed_at IS NULL`) still holds a live `received_at` lease so concurrent deliveries
+   *   never double-execute `onEvent` or release another worker's active claim.
+   * - Reclaims an expired uncommitted row (`now - received_at >= claimLeaseMs`) atomically by
+   *   deleting the stale uncommitted row (`processed_at IS NULL`) and re-inserting with a fresh lease.
    */
   async recordWebhookEvent(event: PaymosWebhookEvent<unknown>): Promise<RecordWebhookEventResult> {
     const data = asRecord(event.data);
@@ -295,6 +317,8 @@ export class SupabasePaymosStore {
       ? asNonEmptyString(data?.id)
       : null;
 
+    const nowMs = this.#clock();
+    const claimReceivedAt = new Date(nowMs).toISOString();
     const row: Record<string, unknown> = {
       event_id: event.event_id,
       event_type: event.event_type,
@@ -305,61 +329,109 @@ export class SupabasePaymosStore {
       payment_channel_deposit_id: depositId,
       is_test: isTest,
       payload: event,
+      received_at: claimReceivedAt,
       processed_at: null,
     };
 
-    const result = await this.#client
-      .from(this.#webhookEventsTable)
-      .upsert(row, { onConflict: "event_id", ignoreDuplicates: true })
-      .select("event_id");
+    const tryInsert = async (): Promise<boolean> => {
+      const result = await this.#client
+        .from(this.#webhookEventsTable)
+        .upsert(row, { onConflict: "event_id", ignoreDuplicates: true })
+        .select("event_id");
 
-    let conflicted = false;
-    if (result.error) {
-      if (result.error.code === PG_UNIQUE_VIOLATION) {
-        conflicted = true;
-      } else {
+      if (result.error) {
+        if (result.error.code === PG_UNIQUE_VIOLATION) {
+          return false;
+        }
         throw new PaymosError("Failed to persist Paymos webhook event in Supabase.");
       }
-    } else {
-      const rows = Array.isArray(result.data) ? result.data : [];
-      if (rows.length > 0) {
-        return {
-          inserted: true,
-          duplicate: false,
-          eventId: event.event_id,
-        };
-      }
-      conflicted = true;
-    }
 
-    if (conflicted) {
+      const rows = Array.isArray(result.data) ? result.data : [];
+      return rows.length > 0;
+    };
+
+    const fetchExisting = async (): Promise<ExistingWebhookEventRow | null> => {
       const existingRes = await this.#client
         .from(this.#webhookEventsTable)
-        .select("event_id,processed_at")
+        .select("event_id,processed_at,received_at")
         .filter("event_id", "eq", event.event_id)
         .maybeSingle();
 
       if (existingRes.error) {
         throw new PaymosError("Failed to inspect existing Paymos webhook event in Supabase.");
       }
+      return (existingRes.data as ExistingWebhookEventRow | null) ?? null;
+    };
 
-      const existing = existingRes.data as ExistingWebhookEventRow | null;
-      const alreadyProcessed =
-        existing !== null &&
-        existing.processed_at !== null &&
-        existing.processed_at !== undefined &&
-        String(existing.processed_at).trim() !== "";
+    const isProcessed = (existing: ExistingWebhookEventRow | null): boolean =>
+      existing !== null &&
+      existing.processed_at !== null &&
+      existing.processed_at !== undefined &&
+      String(existing.processed_at).trim() !== "";
 
+    if (await tryInsert()) {
+      return {
+        inserted: true,
+        duplicate: false,
+        eventId: event.event_id,
+        receivedAt: claimReceivedAt,
+      };
+    }
+
+    const existing = await fetchExisting();
+    if (isProcessed(existing)) {
       return {
         inserted: false,
-        duplicate: alreadyProcessed,
+        duplicate: true,
         eventId: event.event_id,
       };
     }
 
+    if (existing !== null) {
+      const rawReceived = existing.received_at;
+      const receivedAtMs = typeof rawReceived === "string" ? Date.parse(rawReceived) : Number.NaN;
+      // Fail closed as in-progress whenever the uncommitted claim has a live lease
+      // (or lacks a parseable timestamp so we cannot prove the lease expired).
+      const leaseExpired =
+        typeof rawReceived === "string" &&
+        rawReceived.trim() !== "" &&
+        Number.isFinite(receivedAtMs) &&
+        nowMs - receivedAtMs >= this.#claimLeaseMs;
+      if (!leaseExpired) {
+        return {
+          inserted: false,
+          duplicate: false,
+          inProgress: true,
+          eventId: event.event_id,
+        };
+      }
+
+      // Expired lease from a crashed worker: CAS-remove only if still uncommitted with the exact
+      // observed received_at so concurrent reclaims never delete another live worker's fresh claim.
+      await this.releaseWebhookEventClaim(event.event_id, rawReceived);
+    }
+
+    if (await tryInsert()) {
+      return {
+        inserted: true,
+        duplicate: false,
+        eventId: event.event_id,
+        receivedAt: claimReceivedAt,
+      };
+    }
+
+    const afterRetry = await fetchExisting();
+    if (isProcessed(afterRetry)) {
+      return {
+        inserted: false,
+        duplicate: true,
+        eventId: event.event_id,
+      };
+    }
     return {
-      inserted: true,
+      inserted: false,
       duplicate: false,
+      inProgress: true,
       eventId: event.event_id,
     };
   }
@@ -367,17 +439,28 @@ export class SupabasePaymosStore {
   /**
    * Releases an uncommitted webhook claim (`processed_at IS NULL`) when downstream
    * processing fails so a subsequent Paymos retry can cleanly re-claim and fulfill.
+   * When `expectedReceivedAt` is provided, conditionally matches `received_at` (CAS)
+   * so a slow or racing worker can never delete another live worker's active claim.
    */
-  async releaseWebhookEventClaim(eventId: string): Promise<void> {
+  async releaseWebhookEventClaim(eventId: string, expectedReceivedAt?: string): Promise<void> {
     const id = asNonEmptyString(eventId);
     if (!id) {
       throw new TypeError("eventId must be a non-empty string.");
     }
-    const result = await this.#client
+    let query = this.#client
       .from(this.#webhookEventsTable)
       .delete()
-      .filter("event_id", "eq", id)
-      .is("processed_at", null);
+      .filter("event_id", "eq", id);
+
+    if (expectedReceivedAt !== undefined) {
+      const receivedAt = asNonEmptyString(expectedReceivedAt);
+      if (!receivedAt) {
+        throw new TypeError("expectedReceivedAt must be a non-empty string when provided.");
+      }
+      query = query.filter("received_at", "eq", receivedAt);
+    }
+
+    const result = await query.is("processed_at", null);
 
     if (result.error) {
       throw new PaymosError("Failed to release uncommitted Paymos webhook event claim.");
@@ -714,13 +797,21 @@ export class SupabasePaymosStore {
 
   /**
    * Atomically claims a verified webhook event, syncs `paymos_invoices` for `invoice.*` events,
-   * and marks `processed_at` on success; releases the uncommitted claim if syncing fails.
+   * and marks `processed_at` on success; releases the uncommitted claim only when this call owns it.
    */
   async syncWebhookEvent(event: PaymosWebhookEvent<unknown>): Promise<SyncWebhookEventResult> {
     const recorded = await this.recordWebhookEvent(event);
     if (recorded.duplicate) {
       return {
         duplicate: true,
+        eventId: event.event_id,
+        invoiceSync: null,
+      };
+    }
+    if (recorded.inProgress || !recorded.inserted) {
+      return {
+        duplicate: false,
+        inProgress: true,
         eventId: event.event_id,
         invoiceSync: null,
       };
@@ -735,7 +826,7 @@ export class SupabasePaymosStore {
         invoiceSync,
       };
     } catch (cause) {
-      await this.releaseWebhookEventClaim(event.event_id).catch(() => undefined);
+      await this.releaseWebhookEventClaim(event.event_id, recorded.receivedAt).catch(() => undefined);
       throw cause;
     }
   }

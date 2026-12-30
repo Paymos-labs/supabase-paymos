@@ -1315,6 +1315,7 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     };
 
     let hasUncommittedStoreClaim = false;
+    let uncommittedClaimReceivedAt: string | undefined;
     try {
       let duplicate = false;
 
@@ -1322,8 +1323,26 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
         const claim = await options.store.recordWebhookEvent(event);
         if (claim.duplicate) {
           duplicate = true;
+        } else if (claim.inProgress || !claim.inserted) {
+          logServerDiagnostic(
+            options.logger,
+            "warn",
+            "Paymos webhook event is already in progress in another worker.",
+            {
+              code: "webhook_in_progress",
+              eventId: event.event_id,
+              eventType: event.event_type,
+            },
+            secretRedactionList,
+          );
+          return createProblemResponse(
+            409,
+            "webhook_in_progress",
+            "Paymos webhook event is already being processed; retry shortly.",
+          );
         } else {
           hasUncommittedStoreClaim = true;
+          uncommittedClaimReceivedAt = claim.receivedAt;
           await options.store.syncInvoiceFromWebhook(event);
         }
       }
@@ -1355,11 +1374,15 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
       if (options.store && hasUncommittedStoreClaim) {
         await options.store.markWebhookEventProcessed(event.event_id);
         hasUncommittedStoreClaim = false;
+        uncommittedClaimReceivedAt = undefined;
       }
     } catch (cause) {
       if (options.store && hasUncommittedStoreClaim) {
         try {
-          await options.store.releaseWebhookEventClaim(event.event_id);
+          await options.store.releaseWebhookEventClaim(
+            event.event_id,
+            uncommittedClaimReceivedAt,
+          );
         } catch (releaseCause) {
           logServerDiagnostic(
             options.logger,

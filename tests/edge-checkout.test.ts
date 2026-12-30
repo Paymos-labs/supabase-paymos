@@ -1,9 +1,14 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   PROBLEM_CONTENT_TYPE,
   PaymosConfigurationError,
   PaymosEdgeClient,
+  SupabasePaymosStore,
   createPaymosCheckoutHandler,
+  type SupabaseClientLike,
 } from "../src/index.js";
 
 function makeClient(fetchImpl: typeof globalThis.fetch): PaymosEdgeClient {
@@ -343,5 +348,20 @@ describe("createPaymosCheckoutHandler — fail-closed auth, CORS, validation, an
     expect(onInvoiceCreated).toHaveBeenCalledTimes(1);
     const body = (await res.json()) as { invoice_id: string };
     expect(body.invoice_id).toBe("inv_created_1");
+  });
+
+  it("binds paymos-checkout SupabasePaymosStore with expectedEnvironment (A10-07)", () => {
+    const testsDir = dirname(fileURLToPath(import.meta.url));
+    const checkoutFn = readFileSync(
+      resolve(testsDir, "..", "supabase", "functions", "paymos-checkout", "index.ts"),
+      "utf8",
+    );
+    expect(checkoutFn).toContain("new SupabasePaymosStore(supabaseAdmin, { expectedEnvironment })");
+
+    const dummyClient = { from: () => ({}) } as unknown as SupabaseClientLike;
+    const liveStore = new SupabasePaymosStore(dummyClient, { expectedEnvironment: "live" });
+    const sandboxStore = new SupabasePaymosStore(dummyClient, { expectedEnvironment: "sandbox" });
+    expect(liveStore.expectedEnvironment).toBe("live");
+    expect(sandboxStore.expectedEnvironment).toBe("sandbox");
   });
 });

@@ -1,11 +1,18 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
   PROBLEM_CONTENT_TYPE,
   PaymosConfigurationError,
+  SupabasePaymosStore,
   createPaymosWebhookHandler,
   signWebhook,
   type PaymosLogger,
+  type SupabaseClientLike,
+  type SupabaseQueryResult,
+  type SupabaseUpsertOptionsLike,
 } from "../src/index.js";
 
 const SECRET = "whsec_test_secret";
@@ -600,5 +607,236 @@ describe("createPaymosWebhookHandler — anti-oracle & RFC 9457 ProblemDetails",
     expect(defaultSbxRes.status).toBe(403);
     expect((await defaultSbxRes.json()).code).toBe("environment_mismatch");
     expect(defaultOnEvent).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 webhook_in_progress without calling onEvent or releasing foreign claim (B9-06) and enforces fail-closed PAYMOS_ENVIRONMENT template (A10-07)", async () => {
+    const onEvent = vi.fn();
+    const releaseWebhookEventClaim = vi.fn();
+    const syncInvoiceFromWebhook = vi.fn();
+    const fakeStore = {
+      recordWebhookEvent: vi.fn(async () => ({
+        inserted: false,
+        duplicate: false,
+        inProgress: true,
+        eventId: "evt_123",
+      })),
+      syncInvoiceFromWebhook,
+      markWebhookEventProcessed: vi.fn(),
+      releaseWebhookEventClaim,
+    } as unknown as SupabasePaymosStore;
+
+    const handler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      expectedEnvironment: "live",
+      nowSeconds: NOW,
+      store: fakeStore,
+      onEvent,
+      logger: {},
+    });
+
+    const signed = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: VALID_BODY });
+    const res = await handler(
+      makeWebhookRequest(VALID_BODY, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header }),
+    );
+    expect(res.status).toBe(409);
+    expect(res.headers.get("content-type")).toBe(PROBLEM_CONTENT_TYPE);
+    expect((await res.json()).code).toBe("webhook_in_progress");
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(syncInvoiceFromWebhook).not.toHaveBeenCalled();
+    expect(releaseWebhookEventClaim).not.toHaveBeenCalled();
+
+    // A10-07: paymos-webhook Edge Function template must fail closed on any non-empty PAYMOS_ENVIRONMENT other than "live" or "sandbox"
+    const testsDir = dirname(fileURLToPath(import.meta.url));
+    const webhookFn = readFileSync(
+      resolve(testsDir, "..", "supabase", "functions", "paymos-webhook", "index.ts"),
+      "utf8",
+    );
+    expect(webhookFn).toContain('rawEnvironment !== "" && rawEnvironment !== "sandbox" && rawEnvironment !== "live"');
+    expect(webhookFn).toContain("throw new PaymosConfigurationError");
+  });
+
+  it("passes claim.receivedAt to releaseWebhookEventClaim on handler error so a slow worker never deletes a reclaimed live claim (R5-A8-03)", async () => {
+    // 1. Direct spy check: createPaymosWebhookHandler forwards claim.receivedAt into releaseWebhookEventClaim
+    const claimToken = "2026-01-01T00:00:00.000Z";
+    const releaseSpy = vi.fn(async () => undefined);
+    const spyStore = {
+      recordWebhookEvent: vi.fn(async () => ({
+        inserted: true,
+        duplicate: false,
+        eventId: "evt_123",
+        receivedAt: claimToken,
+      })),
+      syncInvoiceFromWebhook: vi.fn(async () => null),
+      markWebhookEventProcessed: vi.fn(async () => undefined),
+      releaseWebhookEventClaim: releaseSpy,
+    } as unknown as SupabasePaymosStore;
+
+    const spyHandler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      expectedEnvironment: "live",
+      nowSeconds: NOW,
+      store: spyStore,
+      onEvent: async () => {
+        throw new Error("HANDLER_FAILURE");
+      },
+      logger: {},
+    });
+
+    const signed = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: VALID_BODY });
+    const failRes = await spyHandler(
+      makeWebhookRequest(VALID_BODY, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header }),
+    );
+    expect(failRes.status).toBe(500);
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledWith("evt_123", claimToken);
+
+    // 2. End-to-end slow-worker CAS race with real SupabasePaymosStore:
+    // Worker A claims at T0 -> hangs past lease -> Worker B reclaims at T1 ->
+    // Worker A throws and attempts cleanup with T0 -> Worker B's claim survives ->
+    // Worker C gets 409 webhook_in_progress -> Worker B finishes cleanly (200).
+    const tables = new Map<string, Map<string, Record<string, unknown>>>([
+      ["paymos_webhook_events", new Map()],
+      ["paymos_invoices", new Map()],
+    ]);
+    const inMemoryClient: SupabaseClientLike = {
+      from(tableName: string) {
+        const table = tables.get(tableName)!;
+        return {
+          select: () => ({
+            filter: (col: string, _op: string, val: unknown) => ({
+              maybeSingle: (): PromiseLike<SupabaseQueryResult<unknown>> => {
+                const match = [...table.values()].find((r) => r[col] === val);
+                return Promise.resolve({ data: match ? { ...match } : null, error: null });
+              },
+            }),
+          }),
+          upsert: (values: Record<string, unknown>, options?: SupabaseUpsertOptionsLike) => {
+            const pk = String(values[options?.onConflict ?? "id"]);
+            let written: Record<string, unknown>[] = [];
+            if (table.has(pk)) {
+              if (!options?.ignoreDuplicates) {
+                const merged = { ...table.get(pk), ...values };
+                table.set(pk, merged);
+                written = [{ ...merged }];
+              }
+            } else {
+              const copy = { ...values };
+              table.set(pk, copy);
+              written = [{ ...copy }];
+            }
+            const res: SupabaseQueryResult<unknown> = { data: written, error: null };
+            return {
+              select: () => Promise.resolve(res),
+              then: (onfulfilled, onrejected) => Promise.resolve(res).then(onfulfilled, onrejected),
+            };
+          },
+          update: (values: Record<string, unknown>) => ({
+            filter: (col: string, _op: string, val: unknown) => {
+              for (const [pk, row] of table.entries()) {
+                if (row[col] === val) table.set(pk, { ...row, ...values });
+              }
+              return Promise.resolve({ data: null, error: null });
+            },
+          }),
+          delete: () => {
+            const filters: Array<{ col: string; op: string; val: unknown }> = [];
+            const builder = {
+              filter: (col: string, op: string, val: unknown) => {
+                filters.push({ col, op, val });
+                return builder;
+              },
+              is: (isCol: string, isVal: null) => {
+                for (const [pk, row] of [...table.entries()]) {
+                  const colVal = row[isCol] === undefined ? null : row[isCol];
+                  if (filters.every((f) => f.op === "eq" && row[f.col] === f.val) && colVal === isVal) {
+                    table.delete(pk);
+                  }
+                }
+                return Promise.resolve({ data: null, error: null });
+              },
+            };
+            return builder;
+          },
+        };
+      },
+    };
+
+    let nowMs = NOW * 1000;
+    const store = new SupabasePaymosStore(inMemoryClient, {
+      claimLeaseSeconds: 60,
+      clock: () => nowMs,
+    });
+
+    let workerAEntered!: () => void;
+    const workerAReady = new Promise<void>((r) => {
+      workerAEntered = r;
+    });
+    let failWorkerA!: () => void;
+    const workerAGate = new Promise<void>((r) => {
+      failWorkerA = r;
+    });
+
+    let workerBEntered!: () => void;
+    const workerBReady = new Promise<void>((r) => {
+      workerBEntered = r;
+    });
+    let finishWorkerB!: () => void;
+    const workerBGate = new Promise<void>((r) => {
+      finishWorkerB = r;
+    });
+
+    let callNum = 0;
+    const onEvent = vi.fn(async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        workerAEntered();
+        await workerAGate;
+        throw new Error("SLOW_WORKER_A_FAILED");
+      }
+      workerBEntered();
+      await workerBGate;
+    });
+
+    const handler = createPaymosWebhookHandler({
+      webhookSecret: SECRET,
+      expectedEnvironment: "live",
+      nowSeconds: NOW,
+      store,
+      onEvent,
+      logger: {},
+    });
+
+    const makeReq = () =>
+      makeWebhookRequest(VALID_BODY, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header });
+
+    // Worker A acquires claim at T0 and hangs in onEvent
+    const workerAPromise = handler(makeReq());
+    await workerAReady;
+
+    // Lease expires; Worker B reclaims at T1 and enters onEvent
+    nowMs = (NOW + 120) * 1000;
+    const expectedT1 = new Date(nowMs).toISOString();
+    const workerBPromise = handler(makeReq());
+    await workerBReady;
+
+    // Slow Worker A now throws and runs catch -> releaseWebhookEventClaim(id, T0)
+    failWorkerA();
+    const resA = await workerAPromise;
+    expect(resA.status).toBe(500);
+
+    // Worker B's T1 claim MUST still be present in the table
+    expect(tables.get("paymos_webhook_events")?.get("evt_123")?.received_at).toBe(expectedT1);
+
+    // Worker C arriving concurrently MUST get 409 webhook_in_progress (no third execution!)
+    const resC = await handler(makeReq());
+    expect(resC.status).toBe(409);
+    expect((await resC.json()).code).toBe("webhook_in_progress");
+    expect(onEvent).toHaveBeenCalledTimes(2);
+
+    // Worker B completes cleanly and commits processed_at
+    finishWorkerB();
+    const resB = await workerBPromise;
+    expect(resB.status).toBe(200);
+    expect(tables.get("paymos_webhook_events")?.get("evt_123")?.processed_at).toBeTruthy();
   });
 });

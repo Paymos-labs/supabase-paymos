@@ -19,6 +19,9 @@ class InMemorySupabaseClient implements SupabaseClientLike {
   readonly tables = new Map<string, Map<string, Record<string, unknown>>>();
   failNextDelete = false;
   failNextInvoiceUpsertError: SupabaseErrorLike | null = null;
+  onBeforeDelete:
+    | ((filters: ReadonlyArray<{ column: string; operator: string; value: unknown }>) => Promise<void> | void)
+    | null = null;
 
   constructor() {
     this.tables.set("paymos_webhook_events", new Map());
@@ -112,26 +115,44 @@ class InMemorySupabaseClient implements SupabaseClientLike {
           return Promise.resolve({ data: updated, error: null });
         },
       }),
-      delete: () => ({
-        filter: (eqCol: string, _operator: string, eqVal: unknown) => ({
-          is: (isCol: string, isVal: boolean | null): PromiseLike<SupabaseQueryResult<unknown>> => {
-            if (this.failNextDelete) {
-              this.failNextDelete = false;
-              return Promise.resolve({
-                data: null,
-                error: { code: "08006", message: "transient connection failure" },
-              });
+      delete: () => {
+        const filters: Array<{ column: string; operator: string; value: unknown }> = [];
+        const executeDelete = async (
+          isCol: string,
+          isVal: boolean | null,
+        ): Promise<SupabaseQueryResult<unknown>> => {
+          if (this.onBeforeDelete) {
+            await this.onBeforeDelete(filters);
+          }
+          if (this.failNextDelete) {
+            this.failNextDelete = false;
+            return {
+              data: null,
+              error: { code: "08006", message: "transient connection failure" },
+            };
+          }
+          for (const [pk, row] of [...table.entries()]) {
+            const colVal = row[isCol] === undefined ? null : row[isCol];
+            const matchesFilters = filters.every((f) => {
+              if (f.operator === "eq") return row[f.column] === f.value;
+              return false;
+            });
+            if (matchesFilters && colVal === isVal) {
+              table.delete(pk);
             }
-            for (const [pk, row] of [...table.entries()]) {
-              const colVal = row[isCol] === undefined ? null : row[isCol];
-              if (row[eqCol] === eqVal && colVal === isVal) {
-                table.delete(pk);
-              }
-            }
-            return Promise.resolve({ data: null, error: null });
+          }
+          return { data: null, error: null };
+        };
+
+        const builder = {
+          filter: (column: string, operator: string, value: unknown) => {
+            filters.push({ column, operator, value });
+            return builder;
           },
-        }),
-      }),
+          is: (isCol: string, isVal: boolean | null) => executeDelete(isCol, isVal),
+        };
+        return builder;
+      },
     };
   }
 }
@@ -368,9 +389,13 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
     expect(onEvent).toHaveBeenCalledTimes(2);
   });
 
-  it("still retries safely even when releaseWebhookEventClaim failed after a crash (processed_at remains NULL)", async () => {
+  it("returns 409 webhook_in_progress during an active lease and recovers cleanly after lease expiry (B9-06)", async () => {
     const supabase = new InMemorySupabaseClient();
-    const store = new SupabasePaymosStore(supabase);
+    let nowMs = 1700000000 * 1000;
+    const store = new SupabasePaymosStore(supabase, {
+      claimLeaseSeconds: 60,
+      clock: () => nowMs,
+    });
     let calls = 0;
     const onEvent = vi.fn(async () => {
       calls += 1;
@@ -413,12 +438,21 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
         body,
       });
 
-    // Attempt 1 crashes AND delete claim fails -> row remains with processed_at = null
+    // Attempt 1 crashes AND delete claim fails -> row remains with processed_at = null & live received_at
     const res1 = await handler(makeReq());
     expect(res1.status).toBe(500);
     expect(supabase.tables.get("paymos_webhook_events")?.get("evt_uncommitted_1")?.processed_at).toBeNull();
 
-    // Attempt 2 sees processed_at === null -> retries fulfillment and marks processed_at
+    // Concurrent/immediate retry BEFORE lease expires -> 409 webhook_in_progress, does NOT re-run onEvent or delete claim
+    nowMs += 10_000;
+    const resInFlight = await handler(makeReq());
+    expect(resInFlight.status).toBe(409);
+    expect((await resInFlight.json()).code).toBe("webhook_in_progress");
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(supabase.tables.get("paymos_webhook_events")?.has("evt_uncommitted_1")).toBe(true);
+
+    // After lease expires (>= 60s), retry reclaims stale uncommitted row, fulfills, and marks processed_at
+    nowMs += 55_000;
     const res2 = await handler(makeReq());
     expect(res2.status).toBe(200);
     expect(onEvent).toHaveBeenCalledTimes(2);
@@ -428,6 +462,245 @@ describe("SupabasePaymosStore — idempotency, retry recovery, & terminal protec
     const res3 = await handler(makeReq());
     expect(res3.status).toBe(200);
     expect(onEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it("prevents concurrent double-execution and foreign claim deletion when two deliveries race (B9-06)", async () => {
+    const supabase = new InMemorySupabaseClient();
+    const nowMs = 1700000000 * 1000;
+    const store = new SupabasePaymosStore(supabase, {
+      claimLeaseSeconds: 120,
+      clock: () => nowMs,
+    });
+
+    let releaseWorkerA!: () => void;
+    const workerAEntered = new Promise<void>((resolve) => {
+      releaseWorkerA = resolve;
+    });
+    let resumeWorkerA!: () => void;
+    const workerAGate = new Promise<void>((resolve) => {
+      resumeWorkerA = resolve;
+    });
+
+    const onEvent = vi.fn(async () => {
+      releaseWorkerA();
+      await workerAGate;
+    });
+
+    const handler = createPaymosWebhookHandler({
+      webhookSecret: "whsec_race_secret",
+      nowSeconds: 1700000000,
+      store,
+      onEvent,
+      logger: {},
+    });
+
+    const evtPayload: PaymosWebhookEvent = {
+      event_id: "evt_concurrent_1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: {
+        invoice_id: "inv_concurrent_1",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: false,
+      },
+    };
+    const body = JSON.stringify(evtPayload);
+    const signed = await signWebhook({
+      secret: "whsec_race_secret",
+      timestamp: 1700000000,
+      rawBody: body,
+    });
+    const makeReq = () =>
+      new Request("https://example.supabase.co/functions/v1/paymos-webhook", {
+        method: "POST",
+        headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header },
+        body,
+      });
+
+    // Worker A acquires claim and pauses inside onEvent
+    const workerAPromise = handler(makeReq());
+    await workerAEntered;
+
+    // Direct store API sees inProgress=true and does not overwrite/delete the active claim
+    const directClaim = await store.recordWebhookEvent(evtPayload);
+    expect(directClaim).toEqual({
+      inserted: false,
+      duplicate: false,
+      inProgress: true,
+      eventId: "evt_concurrent_1",
+    });
+    const directSync = await store.syncWebhookEvent(evtPayload);
+    expect(directSync).toEqual({
+      duplicate: false,
+      inProgress: true,
+      eventId: "evt_concurrent_1",
+      invoiceSync: null,
+    });
+
+    // Worker B arrives concurrently -> gets 409 webhook_in_progress, does NOT call onEvent or release Worker A's claim
+    const resB = await handler(makeReq());
+    expect(resB.status).toBe(409);
+    expect((await resB.json()).code).toBe("webhook_in_progress");
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(supabase.tables.get("paymos_webhook_events")?.has("evt_concurrent_1")).toBe(true);
+
+    // Worker A finishes cleanly and commits processed_at
+    resumeWorkerA();
+    const resA = await workerAPromise;
+    expect(resA.status).toBe(200);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(supabase.tables.get("paymos_webhook_events")?.get("evt_concurrent_1")?.processed_at).toBeTruthy();
+
+    // Subsequent delivery sees committed duplicate -> 200 without re-running onEvent
+    const resC = await handler(makeReq());
+    expect(resC.status).toBe(200);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses received_at CAS during concurrent expired-lease reclaim so a racing worker never deletes a live winner's claim (R5-A8-03)", async () => {
+    const supabase = new InMemorySupabaseClient();
+    let nowMs = 1700000000 * 1000;
+    const store = new SupabasePaymosStore(supabase, {
+      claimLeaseSeconds: 60,
+      clock: () => nowMs,
+    });
+
+    const evtPayload: PaymosWebhookEvent = {
+      event_id: "evt_cas_reclaim_1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: {
+        invoice_id: "inv_cas_reclaim_1",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: false,
+      },
+    };
+
+    // Worker A inserts a claim at T0 and stalls past the 60s lease
+    const claimA = await store.recordWebhookEvent(evtPayload);
+    expect(claimA).toEqual({
+      inserted: true,
+      duplicate: false,
+      eventId: "evt_cas_reclaim_1",
+      receivedAt: new Date(1700000000 * 1000).toISOString(),
+    });
+
+    // Advance past lease expiry so BOTH Worker B and Worker C observe the expired T0 claim
+    nowMs = 1700000100 * 1000;
+
+    let workerCDeleteEntered!: () => void;
+    const workerCAtDelete = new Promise<void>((resolve) => {
+      workerCDeleteEntered = resolve;
+    });
+    let resumeWorkerCDelete!: () => void;
+    const workerCDeleteGate = new Promise<void>((resolve) => {
+      resumeWorkerCDelete = resolve;
+    });
+
+    let deleteCount = 0;
+    supabase.onBeforeDelete = async () => {
+      deleteCount += 1;
+      if (deleteCount === 1) {
+        // Pause the first worker to enter delete (Worker C) right before its CAS delete runs
+        // so Worker B runs its reclaim + insert completely first.
+        workerCDeleteEntered();
+        await workerCDeleteGate;
+      }
+    };
+
+    const workerCPromise = store.recordWebhookEvent(evtPayload);
+    await workerCAtDelete;
+
+    // Worker B arrives 1 second later, deletes T0 via CAS, and inserts fresh claim at T1
+    nowMs = 1700000101 * 1000;
+    const expectedT1 = new Date(nowMs).toISOString();
+    const claimB = await store.recordWebhookEvent(evtPayload);
+    expect(claimB).toEqual({
+      inserted: true,
+      duplicate: false,
+      eventId: "evt_cas_reclaim_1",
+      receivedAt: expectedT1,
+    });
+
+    // Now resume Worker C: its CAS delete carries stale T0, so it MUST NOT delete Worker B's T1 claim
+    resumeWorkerCDelete();
+    const claimC = await workerCPromise;
+    expect(claimC).toEqual({
+      inserted: false,
+      duplicate: false,
+      inProgress: true,
+      eventId: "evt_cas_reclaim_1",
+    });
+
+    // Worker B's fresh T1 claim is intact and untouched
+    const activeRow = supabase.tables.get("paymos_webhook_events")?.get("evt_cas_reclaim_1");
+    expect(activeRow?.received_at).toBe(expectedT1);
+    expect(activeRow?.processed_at).toBeNull();
+
+    // Even if stalled Worker A later calls releaseWebhookEventClaim with its stale T0 token,
+    // Worker B's active T1 claim MUST remain intact.
+    supabase.onBeforeDelete = null;
+    await store.releaseWebhookEventClaim("evt_cas_reclaim_1", claimA.receivedAt);
+    expect(supabase.tables.get("paymos_webhook_events")?.get("evt_cas_reclaim_1")?.received_at).toBe(
+      expectedT1,
+    );
+
+    // Worker B releasing with its own T1 token succeeds cleanly.
+    await store.releaseWebhookEventClaim("evt_cas_reclaim_1", claimB.receivedAt);
+    expect(supabase.tables.get("paymos_webhook_events")?.has("evt_cas_reclaim_1")).toBe(false);
+  });
+
+  it("syncWebhookEvent passes its own receivedAt to releaseWebhookEventClaim on error so it never evicts a reclaimed claim (R5-A8-03)", async () => {
+    const supabase = new InMemorySupabaseClient();
+    let nowMs = 1700000000 * 1000;
+    const store = new SupabasePaymosStore(supabase, {
+      claimLeaseSeconds: 60,
+      clock: () => nowMs,
+    });
+
+    const evtPayload: PaymosWebhookEvent = {
+      event_id: "evt_sync_cas_1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: {
+        invoice_id: "inv_sync_cas_1",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: false,
+      },
+    };
+
+    // Simulate Worker A claiming at T0, pausing during syncInvoiceFromWebhook while Worker B reclaims at T1,
+    // then Worker A failing and entering catch -> releaseWebhookEventClaim(id, T0).
+    const origSyncInvoice = store.syncInvoiceFromWebhook.bind(store);
+    let firstCall = true;
+    let claimBReceivedAt: string | undefined;
+    vi.spyOn(store, "syncInvoiceFromWebhook").mockImplementation(async (evt) => {
+      if (firstCall) {
+        firstCall = false;
+        nowMs = 1700000120 * 1000;
+        const reclaimed = await store.recordWebhookEvent(evt);
+        expect(reclaimed.inserted).toBe(true);
+        claimBReceivedAt = reclaimed.receivedAt;
+        throw new Error("SLOW_WORKER_A_TIMEOUT");
+      }
+      return origSyncInvoice(evt);
+    });
+
+    await expect(store.syncWebhookEvent(evtPayload)).rejects.toThrow("SLOW_WORKER_A_TIMEOUT");
+
+    // Worker B's reclaimed claim MUST still exist with T1!
+    const stored = supabase.tables.get("paymos_webhook_events")?.get("evt_sync_cas_1");
+    expect(stored?.received_at).toBe(claimBReceivedAt);
+    expect(stored?.processed_at).toBeNull();
   });
 
   it("verifies hardened SQL migration (FORCE RLS, partial env-scoped unique index, search_path, immutable terminal trigger) and Edge Function templates", () => {
