@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2027-01-01
+
+- fix(plugins): enable npm OIDC trusted publishing across 28 npm packages [release:patch]
+- ci(plugins): add npm OIDC publish workflows for 28 live npm packages
+
 ## [1.0.3] - 2026-12-30
 
 - fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)

@@ -14,7 +14,7 @@ import {
   SupabasePaymosStore,
   createPaymosWebhookHandler,
   type PaymosEnvironment,
-} from "npm:@paymos/supabase@1.0.3";
+} from "npm:@paymos/supabase@1.0.4";
 
 const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").trim();
 const serviceRoleKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();

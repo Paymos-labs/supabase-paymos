@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/supabase-paymos",
-  "source_commit": "d346891879e2a6912978ac008f6c7945dd359d68",
-  "version": "1.0.3"
+  "source_commit": "a8b6c3f75359c6b94fd70ee7b266a22869a8d778",
+  "version": "1.0.4"
 }

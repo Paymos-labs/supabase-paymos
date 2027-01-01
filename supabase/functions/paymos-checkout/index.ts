@@ -16,7 +16,7 @@ import {
   redactSecrets,
   type PaymosEdgeHandler,
   type PaymosEnvironment,
-} from "npm:@paymos/supabase@1.0.3";
+} from "npm:@paymos/supabase@1.0.4";
 
 let cachedHandler: PaymosEdgeHandler | null = null;
 
